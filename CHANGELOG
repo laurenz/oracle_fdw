@@ -25,6 +25,9 @@ Version 2.10.0
   - Add a CI workflow that automatically tests new commits against PostgreSQL
     v18 and both Oracle server 21/client 19 and Oracle server 23/client 23.
     Patch by Ziming Zhang.
+  - Use Oracle's ROWID (including UROWID for index-organized tables) to
+    identify rows for UPDATE and DELETE, removing the need for primary keys.
+    The "key" column option is still accepted and ignored.
 
 Version 2.9.0, released 2026-06-08
 
