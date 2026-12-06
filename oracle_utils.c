@@ -67,6 +67,18 @@ struct stmtHandleEntry
 	struct stmtHandleEntry *next;
 };
 
+struct snapHandleEntry
+{
+	struct connEntry *connp;   /* owning Oracle connection */
+	void *key;                 /* PostgreSQL executor state */
+	OCISnapshot *snap;         /* OCI_DTYPE_SNAP descriptor */
+	int initialized;           /* first snap_out execution succeeded */
+	struct snapHandleEntry *next;
+};
+
+/* Active statement-level execution snapshots */
+static struct snapHandleEntry *snaplist = NULL;
+
 /*
  * Linked list of handles for cached Oracle connections.
  */
@@ -92,6 +104,8 @@ static void removeEnvironment(OCIEnv *envhp);
 static void registerStmt(OCIStmt *stmthp, OCIEnv *envhp, struct connEntry *connp);
 static void allocLobLocator(OCILobLocator **locpp, OCIStmt *stmthp, OCIEnv *envhp, struct connEntry *connp, oraError error, const char *errmsg);
 static void freeStmt(OCIStmt *stmthp, struct connEntry *connp, OCIError *errhp);
+static struct snapHandleEntry *getOrCreateSnapshot(oracleSession *session, void *snap_key);
+static void freeAllSnapshots(struct connEntry *connp);
 static ub2 getOraType(oraType arg);
 static sb4 bind_out_callback(void *octxp, OCIBind *bindp, ub4 iter, ub4 index, void **bufpp, ub4 **alenp, ub1 *piecep, void **indp, ub2 **rcodep);
 static sb4 bind_in_callback(void *ictxp, OCIBind *bindp, ub4 iter, ub4 index, void **bufpp, ub4 *alenp, ub1 *piecep, void **indpp);
@@ -521,6 +535,7 @@ oracleSession
 		connp->userhp = userhp;
 		connp->geomtype = NULL;
 		connp->stmtlist = NULL;
+		connp->active_isolation_level = ORA_TRANS_SERIALIZABLE;
 		connp->xact_level = 0;
 		connp->next = srvp->connlist;
 		srvp->connlist = connp;
@@ -564,6 +579,7 @@ oracleSession
 		}
 
 		connp->xact_level = 1;
+		connp->active_isolation_level = isolation_level;
 
 		readonly = (isolation_level == ORA_TRANS_READ_ONLY);
 	}
@@ -585,6 +601,26 @@ oracleSession
 	oracleSetSavepoint(session, curlevel);
 
 	return session;
+}
+
+/* Release all snapshots belonging to a PostgreSQL statement. */
+void
+oracleReleaseSnapshots(void *snap_key)
+{
+	struct snapHandleEntry **link = &snaplist;
+	struct snapHandleEntry *entry;
+
+	while ((entry = *link) != NULL)
+	{
+		if (entry->key == snap_key)
+		{
+			*link = entry->next;
+			(void)OCIDescriptorFree(entry->snap, OCI_DTYPE_SNAP);
+			free(entry);
+		}
+		else
+			link = &entry->next;
+	}
 }
 
 /*
@@ -709,6 +745,7 @@ void oracleEndTransaction(void *arg, int is_commit, int noerror)
 	/* close all statements and free their LOB descriptors */
 	while (connp->stmtlist != NULL)
 		freeStmt(connp->stmtlist->stmthp, connp, envp->errhp);
+	freeAllSnapshots(connp);
 
 	/* free objects in cache (might be left behind in case of errors) */
 	(void)OCICacheFree(envp->envhp, envp->errhp, NULL);
@@ -1945,10 +1982,13 @@ oraclePrepareQuery(oracleSession *session, const char *query, const struct oraTa
  * 		This can be called several times for a prepared SQL statement.
  */
 unsigned int
-oracleExecuteQuery(oracleSession *session, const struct oraTable *oraTable, struct paramDesc *paramList, unsigned int prefetch)
+oracleExecuteQuery(oracleSession *session, const struct oraTable *oraTable, struct paramDesc *paramList, unsigned int prefetch, void *snap_key)
 {
 	sb2 *indicators;
 	struct paramDesc *param;
+	struct snapHandleEntry *snap_entry = NULL;
+	const OCISnapshot *snap_in = NULL;
+	OCISnapshot *snap_out = NULL;
 	sword result;
 	ub4 rowcount;
 	int param_count = 0;
@@ -2150,10 +2190,20 @@ oracleExecuteQuery(oracleSession *session, const struct oraTable *oraTable, stru
 		}
 	}
 
+	if (snap_key != NULL &&
+		session->connp->active_isolation_level == ORA_TRANS_READ_COMMITTED)
+	{
+		snap_entry = getOrCreateSnapshot(session, snap_key);
+		if (snap_entry->initialized)
+			snap_in = snap_entry->snap;
+		else
+			snap_out = snap_entry->snap;
+	}
+
 	/* execute the query and get the first "prefetch" rows */
 	result = checkerr(
 		OCIStmtExecute(session->connp->svchp, session->stmthp, session->envp->errhp, (ub4)prefetch, (ub4)0,
-			(CONST OCISnapshot *)NULL, (OCISnapshot *)NULL, OCI_DEFAULT),
+			snap_in, snap_out, OCI_DEFAULT),
 		(dvoid *)session->envp->errhp, OCI_HTYPE_ERROR);
 
 	if (result != OCI_SUCCESS && result != OCI_NO_DATA)
@@ -2183,6 +2233,8 @@ oracleExecuteQuery(oracleSession *session, const struct oraTable *oraTable, stru
 			"error executing query: OCIStmtExecute failed to execute remote query",
 			oraMessage);
 	}
+	else if (snap_out != NULL)
+		snap_entry->initialized = 1;
 
 	/* free indicators */
 	oracleFree(indicators);
@@ -3064,6 +3116,8 @@ closeSession(OCIEnv *envhp, OCIServer *srvhp, OCISession *userhp, int disconnect
 			oracleError(FDW_ERROR, "closeSession internal error: user handle not found in cache");
 	}
 
+	freeAllSnapshots(connp);
+
 	/* terminate the session */
 	if (checkerr(
 		OCISessionEnd(connp->svchp, envp->errhp, connp->userhp, OCI_DEFAULT),
@@ -3331,6 +3385,63 @@ freeStmt(OCIStmt *stmthp, struct connEntry *connp, OCIError *errhp)
 		preventry->next = entry->next;
 
 	free(entry);
+}
+
+/* Find or allocate the snapshot for a statement on this connection. */
+static struct snapHandleEntry *
+getOrCreateSnapshot(oracleSession *session, void *snap_key)
+{
+	struct connEntry *connp = session->connp;
+	struct snapHandleEntry *entry;
+
+	for (entry = snaplist; entry != NULL; entry = entry->next)
+		if (entry->connp == connp && entry->key == snap_key)
+			return entry;
+
+	if ((entry = malloc(sizeof(struct snapHandleEntry))) == NULL)
+		oracleError_i(FDW_OUT_OF_MEMORY,
+			"error executing query: failed to allocate %d bytes of memory",
+			sizeof(struct snapHandleEntry));
+
+	if (OCIDescriptorAlloc(session->envp->envhp, (dvoid **)&entry->snap,
+		OCI_DTYPE_SNAP, (size_t)0, NULL) != OCI_SUCCESS)
+	{
+		free(entry);
+		oracleError_d(FDW_UNABLE_TO_CREATE_EXECUTION,
+			"error executing query: could not allocate snapshot descriptor",
+			"OCIDescriptorAlloc failed for OCI_DTYPE_SNAP");
+	}
+
+	entry->connp = connp;
+	entry->key = snap_key;
+	entry->initialized = 0;
+	entry->next = snaplist;
+	snaplist = entry;
+
+	/* Register statement cleanup callback when creating a new snapshot. */
+	oracleRegisterStmtCallback(snap_key);
+
+	return entry;
+}
+
+/* Free every snapshot owned by this connection. */
+static void
+freeAllSnapshots(struct connEntry *connp)
+{
+	struct snapHandleEntry **link = &snaplist;
+	struct snapHandleEntry *entry;
+
+	while ((entry = *link) != NULL)
+	{
+		if (entry->connp == connp)
+		{
+			*link = entry->next;
+			(void)OCIDescriptorFree(entry->snap, OCI_DTYPE_SNAP);
+			free(entry);
+		}
+		else
+			link = &entry->next;
+	}
 }
 
 /*
