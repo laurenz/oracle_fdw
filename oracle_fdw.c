@@ -1347,6 +1347,25 @@ oracleBeginForeignScan(ForeignScanState *node, int eflags)
 }
 
 /*
+ * oracleRegisterStmtCallback
+ * 		Register a MemoryContext reset callback on the statement's EState
+ * 		so its OCI snapshots are released when the statement ends or errors out.
+ */
+void
+oracleRegisterStmtCallback(void *snap_key)
+{
+#if PG_VERSION_NUM >= 90500
+	EState *estate = (EState *)snap_key;
+	MemoryContextCallback *cb = (MemoryContextCallback *)
+		MemoryContextAlloc(estate->es_query_cxt, sizeof(MemoryContextCallback));
+
+	cb->func = oracleReleaseSnapshots;
+	cb->arg = snap_key;
+	MemoryContextRegisterResetCallback(estate->es_query_cxt, cb);
+#endif
+}
+
+/*
  * oracleIterateForeignScan
  * 		On first invocation (if there is no Oracle statement yet),
  * 		get the actual parameter values and run the remote query against
@@ -1375,7 +1394,13 @@ oracleIterateForeignScan(ForeignScanState *node)
 		oraclePrepareQuery(fdw_state->session, fdw_state->query, fdw_state->oraTable,
 			fdw_state->prefetch, fdw_state->lob_prefetch);
 		(void)oracleExecuteQuery(fdw_state->session, fdw_state->oraTable,
-			fdw_state->paramList, fdw_state->prefetch);
+			fdw_state->paramList, fdw_state->prefetch,
+#if PG_VERSION_NUM >= 90500
+			(void *)node->ss.ps.state
+#else
+			NULL
+#endif
+			);
 	}
 
 	elog(DEBUG3, "oracle_fdw: get next row in foreign table scan");
@@ -2066,7 +2091,7 @@ oracleExecForeignInsert(EState *estate, ResultRelInfo *rinfo, TupleTableSlot *sl
 	setModifyParameters(fdw_state->paramList, slot, planSlot, fdw_state->oraTable, fdw_state->session);
 
 	/* execute the INSERT statement and store RETURNING values in oraTable's columns */
-	rows = oracleExecuteQuery(fdw_state->session, fdw_state->oraTable, fdw_state->paramList, 1);
+	rows = oracleExecuteQuery(fdw_state->session, fdw_state->oraTable, fdw_state->paramList, 1, NULL);
 
 	if (rows > 1)
 		ereport(ERROR,
@@ -2115,7 +2140,7 @@ oracleExecForeignUpdate(EState *estate, ResultRelInfo *rinfo, TupleTableSlot *sl
 	setModifyParameters(fdw_state->paramList, slot, planSlot, fdw_state->oraTable, fdw_state->session);
 
 	/* execute the UPDATE statement and store RETURNING values in oraTable's columns */
-	rows = oracleExecuteQuery(fdw_state->session, fdw_state->oraTable, fdw_state->paramList, 1);
+	rows = oracleExecuteQuery(fdw_state->session, fdw_state->oraTable, fdw_state->paramList, 1, NULL);
 
 	if (rows > 1)
 		ereport(ERROR,
@@ -2165,7 +2190,7 @@ oracleExecForeignDelete(EState *estate, ResultRelInfo *rinfo, TupleTableSlot *sl
 	setModifyParameters(fdw_state->paramList, slot, planSlot, fdw_state->oraTable, fdw_state->session);
 
 	/* execute the DELETE statement and store RETURNING values in oraTable's columns */
-	rows = oracleExecuteQuery(fdw_state->session, fdw_state->oraTable, fdw_state->paramList, 1);
+	rows = oracleExecuteQuery(fdw_state->session, fdw_state->oraTable, fdw_state->paramList, 1, NULL);
 
 	if (rows > 1)
 		ereport(ERROR,
@@ -3702,7 +3727,7 @@ acquireSampleRowsFunc(Relation relation, int elevel, HeapTuple *rows, int targro
 
 	/* execute the query */
 	oraclePrepareQuery(fdw_state->session, fdw_state->query, fdw_state->oraTable, fdw_state->prefetch, fdw_state->lob_prefetch);
-	(void)oracleExecuteQuery(fdw_state->session, fdw_state->oraTable, fdw_state->paramList, fdw_state->prefetch);
+	(void)oracleExecuteQuery(fdw_state->session, fdw_state->oraTable, fdw_state->paramList, fdw_state->prefetch, NULL);
 
 	/* loop through query results */
 	while((index = oracleFetchNext(fdw_state->session, fdw_state->prefetch)) > 0)

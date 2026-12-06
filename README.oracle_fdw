@@ -181,9 +181,11 @@ Foreign server options
   Unfortunately Oracle's implementation of SERIALIZABLE is rather bad and
   causes serialization errors (ORA-08177) in unexpected situations, like
   inserts into the table.  
-  Using READ COMMITTED transactions works around this problem, but **there
-  is a risk of inconsistencies**.  If you want to use it, check your
-  execution plans if the foreign scan could be executed more than once.
+  Using READ COMMITTED transactions works around this problem.  oracle_fdw
+  uses OCI execution snapshots to provide statement-level read consistency
+  for `SELECT` queries on a best-effort basis, but **there is still a risk
+  of inconsistencies** (for example, Oracle ignores execution snapshots for
+  DML statements and `SELECT ... FOR UPDATE`).
 
 - **nchar** (boolean, optional, defaults to `off`)
 
