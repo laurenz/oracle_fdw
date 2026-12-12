@@ -51,19 +51,20 @@ static int readonly = 0;
 
 /*
  * Linked list of open Oracle statement handles.
- * Each of these has a linked list of LOB locators.
+ * Each of these has a linked list of OCI descriptors (LOB locators and ROWIDs).
  */
 
-struct lobLocatorEntry
+struct descriptorEntry
 {
-	OCILobLocator *lobloc;
-	struct lobLocatorEntry *next;
+	void *desc;
+	ub4 type;
+	struct descriptorEntry *next;
 };
 
 struct stmtHandleEntry
 {
 	OCIStmt *stmthp;
-	struct lobLocatorEntry *loclist;
+	struct descriptorEntry *desclist;
 	struct stmtHandleEntry *next;
 };
 
@@ -90,7 +91,7 @@ static void closeSession(OCIEnv *envhp, OCIServer *srvhp, OCISession *userhp, in
 static void disconnectServer(OCIEnv *envhp, OCIServer *srvhp);
 static void removeEnvironment(OCIEnv *envhp);
 static void registerStmt(OCIStmt *stmthp, OCIEnv *envhp, struct connEntry *connp);
-static void allocLobLocator(OCILobLocator **locpp, OCIStmt *stmthp, OCIEnv *envhp, struct connEntry *connp, oraError error, const char *errmsg);
+static void allocDescriptor(void **descpp, ub4 desc_type, OCIStmt *stmthp, OCIEnv *envhp, struct connEntry *connp, oraError error, const char *errmsg);
 static void freeStmt(OCIStmt *stmthp, struct connEntry *connp, OCIError *errhp);
 static ub2 getOraType(oraType arg);
 static sb4 bind_out_callback(void *octxp, OCIBind *bindp, ub4 iter, ub4 index, void **bufpp, ub4 **alenp, ub1 *piecep, void **indp, ub2 **rcodep);
@@ -995,7 +996,6 @@ struct oraTable
 		reply->cols[i-1]->pgtypmod = 0;
 		reply->cols[i-1]->used = 0;
 		reply->cols[i-1]->strip_zeros = 0;
-		reply->cols[i-1]->pkey = 0;
 		reply->cols[i-1]->val = NULL;
 		reply->cols[i-1]->val_len = NULL;
 		reply->cols[i-1]->val_null = NULL;
@@ -1801,15 +1801,24 @@ oraclePrepareQuery(oracleSession *session, const char *query, const struct oraTa
 				if (oraTable->cols[i]->pgtype == UUIDOID)
 					type = SQLT_STR;
 
-				/* check if it is a LOB column */
+				/* check if it is a LOB or ROWID descriptor column */
 				if (type == SQLT_BLOB || type == SQLT_BFILE || type == SQLT_CLOB)
 				{
 					/* allocate an array of LOB locators, store the pointers in "val" */
 					for (j = 0; j < prefetch; ++j)
-						allocLobLocator((OCILobLocator **)oraTable->cols[i]->val + j,
-							session->stmthp, session->envp->envhp, session->connp,
+						allocDescriptor((void **)((OCILobLocator **)oraTable->cols[i]->val + j),
+							OCI_DTYPE_LOB, session->stmthp, session->envp->envhp, session->connp,
 							FDW_UNABLE_TO_CREATE_EXECUTION,
 							"error executing query: OCIDescriptorAlloc failed to allocate LOB descriptor");
+				}
+				else if (type == SQLT_RDD)
+				{
+					/* allocate an array of ROWID descriptors, store the pointers in "val" */
+					for (j = 0; j < prefetch; ++j)
+						allocDescriptor((void **)((OCIRowid **)oraTable->cols[i]->val + j),
+							OCI_DTYPE_ROWID, session->stmthp, session->envp->envhp, session->connp,
+							FDW_UNABLE_TO_CREATE_EXECUTION,
+							"error executing query: OCIDescriptorAlloc failed to allocate ROWID descriptor");
 				}
 
 				/* define result value */
@@ -1904,8 +1913,8 @@ oraclePrepareQuery(oracleSession *session, const char *query, const struct oraTa
 				if (type == SQLT_BLOB || type == SQLT_BFILE || type == SQLT_CLOB)
 				{
 					/* allocate a LOB locator, store a pointer to it in "val" */
-					allocLobLocator((OCILobLocator **)oraTable->cols[i]->val,
-						session->stmthp, session->envp->envhp, session->connp,
+					allocDescriptor((void **)((OCILobLocator **)oraTable->cols[i]->val),
+						OCI_DTYPE_LOB, session->stmthp, session->envp->envhp, session->connp,
 						FDW_UNABLE_TO_CREATE_EXECUTION,
 						"error executing query: OCIDescriptorAlloc failed to allocate LOB descriptor");
 				}
@@ -2446,6 +2455,29 @@ oracleGetLob(oracleSession *session, void *locptr, oraType type, char **value, l
 }
 
 /*
+ * oracleGetRowid
+ * 		Convert an Oracle ROWID/UROWID descriptor to its character representation
+ * 		in "buf" (of size "buf_size") and return the number of bytes written.
+ */
+uint16_t
+oracleGetRowid(oracleSession *session, void *rowidptr, char *buf, uint16_t buf_size)
+{
+	ub2 len = (ub2)buf_size;
+	sword status;
+
+	status = OCIRowidToChar(*(OCIRowid **)rowidptr, (OraText *)buf, &len, session->envp->errhp);
+	if (status != OCI_SUCCESS)
+	{
+		(void)checkerr(status, (dvoid *)session->envp->errhp, OCI_HTYPE_ERROR);
+		oracleError_d(FDW_UNABLE_TO_CREATE_EXECUTION,
+			"error fetching result: OCIRowidToChar failed to convert ROWID",
+			oraMessage);
+	}
+
+	return (uint16_t)len;
+}
+
+/*
  * oracleClientVersion
  * 		Returns the five components of the client version.
  */
@@ -2526,7 +2558,7 @@ void *oracleGetGeometryType(oracleSession *session)
  * 		Get the next element in the ordered list of tables and their columns for "schema".
  * 		Returns 0 if there are no more columns, -1 if the remote schema does not exist, else 1.
  */
-int oracleGetImportColumn(oracleSession *session, char *dblink, char *schema, char *limit_to, char **tabname, char **colname, oraType *type, int *charlen, int *typeprec, int *typescale, int *nullable, int *key, int skip_tables, int skip_views, int skip_matviews)
+int oracleGetImportColumn(oracleSession *session, char *dblink, char *schema, char *limit_to, char **tabname, char **colname, oraType *type, int *charlen, int *typeprec, int *typescale, int *nullable, int skip_tables, int skip_views, int skip_matviews)
 {
 	/* the static variables will contain data returned to the caller */
 	static char s_tabname[129], s_colname[129];
@@ -2536,23 +2568,15 @@ int oracleGetImportColumn(oracleSession *session, char *dblink, char *schema, ch
 	const char * const schema_query = "SELECT COUNT(*) FROM all_users WHERE username = :nsp";
 	const char * const column_query_template =
 		"SELECT col.table_name, col.column_name, col.data_type, col.data_type_owner,\n"
-		"       col.char_length, col.data_precision, col.data_scale, col.nullable,\n"
-		"       CASE WHEN primkey_col.position IS NOT NULL THEN 1 ELSE 0 END AS primary_key\n"
+		"       col.char_length, col.data_precision, col.data_scale, col.nullable\n"
 		"FROM all_tab_columns%s col,\n"
-		"     (SELECT con.table_name, cons_col.column_name, cons_col.position\n"
-		"      FROM all_constraints%s con, all_cons_columns%s cons_col\n"
-		"      WHERE con.owner = cons_col.owner AND con.table_name = cons_col.table_name\n"
-		"        AND con.constraint_name = cons_col.constraint_name\n"
-		"        AND con.constraint_type = 'P' AND con.owner = :nsp) primkey_col,\n"
 		"     (SELECT owner, object_name,\n"
 		"             /* materialized views show up as TABLE and as MATERIALIZED VIEW */\n"
 		"             min(object_type) AS object_type\n"
 		"           FROM all_objects%s\n"
 		"           WHERE object_type <> 'INDEX'\n"
 		"           GROUP BY owner, object_name) obj\n"
-		"WHERE col.table_name = primkey_col.table_name(+)\n"
-		"  AND col.column_name = primkey_col.column_name(+)\n"
-		"  AND col.owner = :nsp\n"
+		"WHERE col.owner = :nsp\n"
 		"  AND col.table_name = obj.object_name AND obj.owner = :nsp\n"
 		"  AND obj.object_type IN ('silly'%s)\n"
 		"%s%s%sORDER BY col.table_name, col.column_id";
@@ -2560,12 +2584,12 @@ int oracleGetImportColumn(oracleSession *session, char *dblink, char *schema, ch
 	OCIBind *bndhp = NULL;
 	sb2 ind = 0, ind_tabname, ind_colname, ind_typename, ind_typeowner = OCI_IND_NOTNULL,
 		ind_charlen = OCI_IND_NOTNULL, ind_precision = OCI_IND_NOTNULL, ind_scale = OCI_IND_NOTNULL,
-		ind_isnull, ind_key;
+		ind_isnull;
 	OCIDefine *defnhp_tabname = NULL, *defnhp_colname = NULL, *defnhp_typename = NULL,
 		*defnhp_typeowner = NULL, *defnhp_charlen = NULL, *defnhp_precision = NULL,
-		*defnhp_scale = NULL, *defnhp_isnull = NULL, *defnhp_key = NULL, *defnhp_count = NULL;
+		*defnhp_scale = NULL, *defnhp_isnull = NULL, *defnhp_count = NULL;
 	ub2 len_tabname, len_colname, len_typename, len_typeowner,
-		len_charlen, len_precision, len_scale, len_isnull, len_key, len_count;
+		len_charlen, len_precision, len_scale, len_isnull, len_count;
 	ub4 prefetch_rows = 50;
 	sword result;
 
@@ -2659,12 +2683,12 @@ int oracleGetImportColumn(oracleSession *session, char *dblink, char *schema, ch
 			strcat(object_types, ", 'MATERIALIZED VIEW'");
 
 		/* construct the query by appending the dblink to the catalog tables */
-		column_query = oracleAlloc(1 + strlen(column_query_template) - 10
-								   + 4 * strlen(table_suffix)
+		column_query = oracleAlloc(1 + strlen(column_query_template) - 12
+								   + 2 * strlen(table_suffix)
 								   + strlen(object_types)
 								   + (limit_to ? 34 + strlen(limit_to) : 0));
 		sprintf(column_query, column_query_template,
-				table_suffix, table_suffix, table_suffix, table_suffix,
+				table_suffix, table_suffix,
 				object_types,
 				(limit_to ? "  AND upper(col.table_name) IN (" : ""),
 				(limit_to ? limit_to : ""),
@@ -2807,18 +2831,6 @@ int oracleGetImportColumn(oracleSession *session, char *dblink, char *schema, ch
 		{
 			oracleError_d(FDW_UNABLE_TO_CREATE_EXECUTION,
 				"error importing foreign schema: OCIDefineByPos failed to define result for nullability",
-				oraMessage);
-		}
-
-		if (checkerr(
-			OCIDefineByPos(session->stmthp, &defnhp_key, session->envp->errhp, (ub4)9,
-				(dvoid *)key, (sb4)sizeof(int),
-				SQLT_INT, (dvoid *)&ind_key,
-				(ub2 *)&len_key, NULL, OCI_DEFAULT),
-			(dvoid *)session->envp->errhp, OCI_HTYPE_ERROR) != OCI_SUCCESS)
-		{
-			oracleError_d(FDW_UNABLE_TO_CREATE_EXECUTION,
-				"error importing foreign schema: OCIDefineByPos failed to define result for primary key",
 				oraMessage);
 		}
 
@@ -3245,21 +3257,21 @@ registerStmt(OCIStmt *stmthp, OCIEnv *envhp, struct connEntry *connp)
 
 	/* add the handle to the linked list */
 	entry->stmthp = stmthp;
-	entry->loclist = NULL;
+	entry->desclist = NULL;
 	entry->next = connp->stmtlist;
 	connp->stmtlist = entry;
 }
 
 /*
- * allocLobLocator
- * 		Allocate an Oracle LOB locator, store it in the statement's linked list.
+ * allocDescriptor
+ * 		Allocate an OCI descriptor, store it in the statement's linked list.
  */
 
 void
-allocLobLocator(OCILobLocator **locpp, OCIStmt *stmthp, OCIEnv *envhp, struct connEntry *connp, oraError error, const char *errmsg)
+allocDescriptor(void **descpp, ub4 desc_type, OCIStmt *stmthp, OCIEnv *envhp, struct connEntry *connp, oraError error, const char *errmsg)
 {
 	struct stmtHandleEntry *entry;
-	struct lobLocatorEntry *locentry;
+	struct descriptorEntry *descentry;
 
 	/* find the statement handle in the linked list */
 	for (entry = connp->stmtlist; entry != NULL; entry = entry->next)
@@ -3267,38 +3279,39 @@ allocLobLocator(OCILobLocator **locpp, OCIStmt *stmthp, OCIEnv *envhp, struct co
 			break;
 
 	if (entry == NULL)
-		oracleError(FDW_ERROR, "internal error allocating LOB locator: statement not found in list");
+		oracleError(FDW_ERROR, "internal error allocating OCI descriptor: statement not found in list");
 
 	/* create entry for the linked list */
-	if ((locentry = malloc(sizeof(struct lobLocatorEntry))) == NULL)
+	if ((descentry = malloc(sizeof(struct descriptorEntry))) == NULL)
 	{
 		oracleError_i(FDW_OUT_OF_MEMORY,
 			"error allocating handle: failed to allocate %d bytes of memory",
-			sizeof(struct lobLocatorEntry));
+			sizeof(struct descriptorEntry));
 	}
 
-	if (OCIDescriptorAlloc((const dvoid *)envhp, (void **)locpp, OCI_DTYPE_LOB, (size_t)0, NULL) != OCI_SUCCESS)
+	if (OCIDescriptorAlloc((const dvoid *)envhp, descpp, desc_type, (size_t)0, NULL) != OCI_SUCCESS)
 	{
-		free(locentry);
+		free(descentry);
 		oracleError(error, errmsg);
 	}
 
 	/* add the handle to the linked list */
-	locentry->lobloc = *locpp;
-	locentry->next = entry->loclist;
-	entry->loclist = locentry;
+	descentry->desc = *descpp;
+	descentry->type = desc_type;
+	descentry->next = entry->desclist;
+	entry->desclist = descentry;
 }
 
 /*
  * freeStmt
- * 		Free an Oracle statement handle and all its LOB locators.
+ * 		Free an Oracle statement handle and all its OCI descriptors.
  */
 
 void
 freeStmt(OCIStmt *stmthp, struct connEntry *connp, OCIError *errhp)
 {
 	struct stmtHandleEntry *entry, *preventry = NULL;
-	struct lobLocatorEntry *locentry;
+	struct descriptorEntry *descentry;
 
 	/* find it in the linked list */
 	for (entry = connp->stmtlist; entry != NULL; entry = entry->next)
@@ -3312,13 +3325,13 @@ freeStmt(OCIStmt *stmthp, struct connEntry *connp, OCIError *errhp)
 	if (entry == NULL)
 		oracleError(FDW_ERROR, "internal error freeing statement handle: not found in list");
 
-	/* free all the LOB descriptors */
-	while (entry->loclist != NULL)
+	/* free all the OCI descriptors */
+	while (entry->desclist != NULL)
 	{
-		(void)OCIDescriptorFree(entry->loclist->lobloc, OCI_DTYPE_LOB);
-		locentry = entry->loclist->next;
-		free(entry->loclist);
-		entry->loclist = locentry;
+		(void)OCIDescriptorFree(entry->desclist->desc, entry->desclist->type);
+		descentry = entry->desclist->next;
+		free(entry->desclist);
+		entry->desclist = descentry;
 	}
 
 	/* free the statement handle */
@@ -3358,6 +3371,8 @@ getOraType(oraType arg)
 			return SQLT_LVB;
 		case ORA_TYPE_GEOMETRY:
 			return SQLT_NTY;
+		case ORA_TYPE_ROWID:
+			return SQLT_RDD;
 		default:
 			/* all other columns are converted to strings */
 			return SQLT_STR;

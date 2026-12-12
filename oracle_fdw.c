@@ -8,6 +8,7 @@
 #include "postgres.h"
 
 #include "fmgr.h"
+#include "funcapi.h"
 #include "access/htup_details.h"
 #include "access/reloptions.h"
 #include "access/sysattr.h"
@@ -247,6 +248,10 @@ static struct OracleFdwOption valid_options[] = {
 
 #define option_count (sizeof(valid_options)/sizeof(struct OracleFdwOption))
 
+/* attribute number and junk name for the hidden Oracle ROWID */
+#define ORACLE_IDENTITY_ATTRIBUTE SelfItemPointerAttributeNumber
+#define ORACLE_IDENTITY_JUNK_NAME "oracle_fdw_rowid"
+
 /*
  * FDW-specific information for RelOptInfo.fdw_private and ForeignScanState.fdw_state.
  * The same structure is used to hold information for query planning and execution.
@@ -278,6 +283,11 @@ struct OracleFdwState {
 	char *order_clause;            /* for ORDER BY pushdown */
 	List *usable_pathkeys;         /* for ORDER BY pushdown */
 	char *where_clause;            /* deparsed where clause */
+	AttrNumber tableoid_attno;     /* tableoid attribute in the scan slot */
+	AttrNumber wholerow_attno;     /* whole-row attribute in the scan slot */
+	AttrNumber rowid_attno;        /* ROWID junk attribute in the modify input slot */
+
+	Relation rel;                  /* scan relation, valid during execution */
 
 	/*
 	 * Restriction clauses, divided into safe and unsafe to pushdown subsets.
@@ -376,7 +386,7 @@ static List *oracleImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid server
  */
 static struct OracleFdwState *getFdwState(Oid foreigntableid, double *sample_percent, Oid userid);
 static void oracleGetOptions(Oid foreigntableid, Oid userid, List **options);
-static char *createQuery(struct OracleFdwState *fdwState, RelOptInfo *foreignrel, bool for_update, List *query_pathkeys);
+static char *createQuery(struct OracleFdwState *fdwState, RelOptInfo *foreignrel, bool for_update, bool need_rowid, List *query_pathkeys);
 static void deparseFromExprForRel(struct OracleFdwState *fdwState, StringInfo buf, RelOptInfo *joinrel, List **params_list);
 #ifdef JOIN_API
 static void appendConditions(List *exprs, StringInfo buf, RelOptInfo *joinrel, List **params_list);
@@ -409,7 +419,10 @@ static char *convertUUID(char *uuid);
 static struct OracleFdwState *copyPlanData(struct OracleFdwState *orig);
 static void subtransactionCallback(SubXactEvent event, SubTransactionId mySubid, SubTransactionId parentSubid, void *arg);
 static void addParam(struct paramDesc **paramList, char *name, Oid pgtype, oraType oratype, int colnum);
-static void setModifyParameters(struct paramDesc *paramList, TupleTableSlot *newslot, TupleTableSlot *oldslot, struct oraTable *oraTable, oracleSession *session);
+static void setModifyParameters(struct OracleFdwState *fdw_state, TupleTableSlot *newslot, TupleTableSlot *oldslot);
+#if PG_VERSION_NUM >= 90500
+static List *buildScanTlistWithRowid(struct OracleFdwState *fdwState, RelOptInfo *foreignrel, TupleDesc tupdesc, List *tlist, List *local_conds);
+#endif
 static void transactionCallback(XactEvent event, void *arg);
 static void exitHook(int code, Datum arg);
 static void oracleDie(SIGNAL_ARGS);
@@ -420,6 +433,8 @@ static bool hasTrigger(Relation rel, CmdType cmdtype);
 static void buildInsertQuery(StringInfo sql, struct OracleFdwState *fdwState);
 static void buildUpdateQuery(StringInfo sql, struct OracleFdwState *fdwState, List *targetAttrs);
 static void appendReturningClause(StringInfo sql, struct OracleFdwState *fdwState);
+static struct oraColumn *findColumnByAttnum(const struct oraTable *table, int attnum);
+static struct oraColumn *getRowidColumn(struct OracleFdwState *fdwState);
 #ifdef IMPORT_API
 static char *fold_case(char *name, fold_t foldcase, int collation);
 #endif  /* IMPORT_API */
@@ -1075,7 +1090,7 @@ ForeignScan
 	struct OracleFdwState *fdwState = (struct OracleFdwState *)foreignrel->fdw_private;
 	List *fdw_private = NIL;
 	int i;
-	bool need_keys = false, for_update = false, has_trigger;
+	bool need_rowid = false, for_update = false, has_trigger;
 	Relation rel;
 	Index scan_relid;  /* will be 0 for join relations */
 	List *local_exprs = fdwState->local_conds;
@@ -1102,23 +1117,15 @@ ForeignScan
 			root->parse->commandType == CMD_DELETE))
 #endif  /* PG_VERSION_NUM */
 		{
-			/* we need the table's primary key columns */
-			need_keys = true;
+			/* we need the ROWID to identify the row to modify */
+			need_rowid = true;
 		}
 
 		/* check if FOR [KEY] SHARE/UPDATE was specified */
-		if (need_keys || get_parse_rowmark(root->parse, foreignrel->relid))
+		if (need_rowid || get_parse_rowmark(root->parse, foreignrel->relid))
 		{
 			/* we should add FOR UPDATE */
 			for_update = true;
-		}
-
-		if (need_keys)
-		{
-			/* we need to fetch all primary key columns */
-			for (i=0; i<fdwState->oraTable->ncols; ++i)
-				if (fdwState->oraTable->cols[i]->pkey)
-					fdwState->oraTable->cols[i]->used = 1;
 		}
 
 		/*
@@ -1126,6 +1133,19 @@ ForeignScan
 		 * use NoLock here.
 		 */
 		rel = table_open(foreigntableid, NoLock);
+
+		if (need_rowid)
+		{
+			struct oraColumn *rowid;
+
+			/* include ROWID in the remote query and the scan tuple */
+			rowid = getRowidColumn(fdwState);
+			rowid->varno = foreignrel->relid;
+#if PG_VERSION_NUM >= 90500
+			fdw_scan_tlist = buildScanTlistWithRowid(fdwState, foreignrel,
+											RelationGetDescr(rel), tlist, local_exprs);
+#endif
+		}
 
 		/* is there an AFTER trigger FOR EACH ROW? */
 		has_trigger = (foreignrel->relid == root->parse->resultRelation)
@@ -1197,7 +1217,7 @@ ForeignScan
 #endif  /* JOIN_API */
 
 	/* create remote query */
-	fdwState->query = createQuery(fdwState, foreignrel, for_update, best_path->path.pathkeys);
+	fdwState->query = createQuery(fdwState, foreignrel, for_update, need_rowid, best_path->path.pathkeys);
 	elog(DEBUG1, "oracle_fdw: remote query is: %s", fdwState->query);
 
 	/* get PostgreSQL column data types, check that they match Oracle's */
@@ -1290,6 +1310,30 @@ oracleBeginForeignScan(ForeignScanState *node, int eflags)
 	/* deserialize private plan data */
 	fdw_state = deserializePlanData(fdw_private);
 	node->fdw_state = (void *)fdw_state;
+
+	fdw_state->rel = node->ss.ss_currentRelation;
+#if PG_VERSION_NUM >= 90500
+	if (fdw_state->rel != NULL && fsplan->fdw_scan_tlist != NIL)
+	{
+		int i;
+
+		/* Only tableoid and whole-row values can follow the table columns and ROWID. */
+		for (i = fdw_state->oraTable->npgcols + 1; i < list_length(fsplan->fdw_scan_tlist); ++i)
+		{
+			TargetEntry *tle = list_nth(fsplan->fdw_scan_tlist, i);
+			Var *var = (Var *) tle->expr;
+
+			Assert(IsA(var, Var));
+			if (var->varattno == TableOidAttributeNumber)
+				fdw_state->tableoid_attno = tle->resno;
+			else
+			{
+				Assert(var->varattno == InvalidAttrNumber);
+				fdw_state->wholerow_attno = tle->resno;
+			}
+		}
+	}
+#endif
 
 	/* create an ExprState tree for the parameter expressions */
 #if PG_VERSION_NUM < 100000
@@ -1419,6 +1463,28 @@ oracleIterateForeignScan(ForeignScanState *node)
 		/* convert result to arrays of values and null indicators */
 		convertTuple(fdw_state, index, slot->tts_values, slot->tts_isnull);
 
+		if (fdw_state->tableoid_attno != InvalidAttrNumber)
+		{
+			int i = fdw_state->tableoid_attno - 1;
+
+			slot->tts_values[i] = ObjectIdGetDatum(RelationGetRelid(fdw_state->rel));
+			slot->tts_isnull[i] = false;
+		}
+		if (fdw_state->wholerow_attno != InvalidAttrNumber)
+		{
+			int i = fdw_state->wholerow_attno - 1;
+			MemoryContext oldcontext;
+			HeapTuple tuple;
+
+			/* The first attributes in the scan slot match the table descriptor. */
+			oldcontext = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
+			tuple = heap_form_tuple(RelationGetDescr(fdw_state->rel),
+									   slot->tts_values, slot->tts_isnull);
+			slot->tts_values[i] = HeapTupleGetDatum(tuple);
+			slot->tts_isnull[i] = false;
+			MemoryContextSwitchTo(oldcontext);
+		}
+
 		/* store the virtual tuple */
 		ExecStoreVirtualTuple(slot);
 	}
@@ -1469,7 +1535,7 @@ oracleReScanForeignScan(ForeignScanState *node)
 
 /*
  * oracleAddForeignUpdateTargets
- * 		Add the primary key columns as resjunk entries.
+ * 		Register the hidden Oracle ROWID as a resjunk entry.
  */
 void
 oracleAddForeignUpdateTargets(
@@ -1483,82 +1549,34 @@ oracleAddForeignUpdateTargets(
 	Relation target_relation
 )
 {
-	Oid relid = RelationGetRelid(target_relation);
-	TupleDesc tupdesc = target_relation->rd_att;
-	int i;
-	bool has_key = false;
+#if PG_VERSION_NUM >= 90500
+	Oid relid;
+	Var *var;
 
+	relid = RelationGetRelid(target_relation);
 	elog(DEBUG1, "oracle_fdw: add target columns for update on %d", relid);
 
-	/* loop through all columns of the foreign table */
-	for (i=0; i<tupdesc->natts; ++i)
-	{
-		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
-		AttrNumber attrno = att->attnum;
-		List *options;
-		ListCell *option;
-
-		/* look for the "key" option on this column */
-		options = GetForeignColumnOptions(relid, attrno);
-		foreach(option, options)
-		{
-			DefElem *def = (DefElem *)lfirst(option);
-
-			/* if "key" is set, add a resjunk for this column */
-			if (strcmp(def->defname, OPT_KEY) == 0)
-			{
-				if (getBoolVal(def))
-				{
-					Var *var;
-#if PG_VERSION_NUM < 140000
-					TargetEntry *tle;
-
-					/* Make a Var representing the desired value */
-					var = makeVar(
-							parsetree->resultRelation,
-							attrno,
-							att->atttypid,
-							att->atttypmod,
-							att->attcollation,
-							0);
-
-					/* Wrap it in a resjunk TLE with the right name ... */
-					tle = makeTargetEntry((Expr *)var,
-							list_length(parsetree->targetList) + 1,
-							pstrdup(NameStr(att->attname)),
-							true);
-
-					/* ... and add it to the query's targetlist */
-					parsetree->targetList = lappend(parsetree->targetList, tle);
+	var = makeVar(
+#if PG_VERSION_NUM >= 140000
+			rtindex,
 #else
-					/* Make a Var representing the desired value */
-					var = makeVar(
-							rtindex,
-							attrno,
-							att->atttypid,
-							att->atttypmod,
-							att->attcollation,
-							0);
+			parsetree->resultRelation,
+#endif
+			ORACLE_IDENTITY_ATTRIBUTE, TEXTOID, -1, InvalidOid, 0);
 
-					add_row_identity_var(root, var, rtindex, NameStr(att->attname));
+#if PG_VERSION_NUM >= 140000
+	add_row_identity_var(root, var, rtindex, ORACLE_IDENTITY_JUNK_NAME);
+#else
+	parsetree->targetList = lappend(parsetree->targetList,
+		makeTargetEntry((Expr *)var, list_length(parsetree->targetList) + 1,
+			pstrdup(ORACLE_IDENTITY_JUNK_NAME), true));
+#endif
+#else
+	ereport(ERROR,
+			(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
+			 errmsg("cannot update or delete on foreign Oracle table"),
+			 errdetail("UPDATE and DELETE require PostgreSQL 9.5 or later.")));
 #endif  /* PG_VERSION_NUM */
-
-					has_key = true;
-				}
-			}
-			else if (strcmp(def->defname, OPT_STRIP_ZEROS) != 0)
-			{
-				elog(ERROR, "impossible column option \"%s\"", def->defname);
-			}
-		}
-	}
-
-	if (! has_key)
-		ereport(ERROR,
-				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
-				errmsg("no primary key column specified for foreign Oracle table"),
-				errdetail("For UPDATE or DELETE, at least one foreign table column must be marked as primary key column."),
-				errhint("Set the option \"%s\" on the columns that belong to the primary key.", OPT_KEY)));
 }
 
 /*
@@ -1578,8 +1596,7 @@ oraclePlanForeignModify(PlannerInfo *root, ModifyTable *plan, Index resultRelati
 	List *returningList = NIL;
 	struct OracleFdwState *fdwState;
 	int attnum, i;
-	bool has_trigger = false, firstcol;
-	char paramName[10];
+	bool has_trigger = false;
 	TupleDesc tupdesc;
 	Bitmapset *updated_cols = NULL;
 	Oid check_user;
@@ -1638,6 +1655,9 @@ oraclePlanForeignModify(PlannerInfo *root, ModifyTable *plan, Index resultRelati
 		 * should be used (if invalid, the current user is used).
 		 */
 		fdwState = getFdwState(rte->relid, NULL, check_user);
+
+	/* DML RETURNING produces at most one row per execution. */
+	fdwState->prefetch = 1;
 
 	initStringInfo(&sql);
 
@@ -1796,31 +1816,10 @@ oraclePlanForeignModify(PlannerInfo *root, ModifyTable *plan, Index resultRelati
 
 	if (operation == CMD_UPDATE || operation == CMD_DELETE)
 	{
-		/* add WHERE clause with the primary key columns */
+		/* identify the row using the ROWID fetched by the scan */
+		appendStringInfo(&sql, " WHERE ROWID = :ora_rowid");
 
-		firstcol = true;
-		for (i=0; i<fdwState->oraTable->ncols; ++i)
-		{
-			if (fdwState->oraTable->cols[i]->pkey)
-			{
-				/* add a parameter description */
-				snprintf(paramName, 9, ":k%d", fdwState->oraTable->cols[i]->pgattnum);
-				addParam(&fdwState->paramList, paramName, fdwState->oraTable->cols[i]->pgtype,
-					fdwState->oraTable->cols[i]->oratype, i);
-
-				/* add column and parameter name to query */
-				if (firstcol)
-				{
-					appendStringInfo(&sql, " WHERE");
-					firstcol = false;
-				}
-				else
-					appendStringInfo(&sql, " AND");
-
-				appendStringInfo(&sql, " %s = ", fdwState->oraTable->cols[i]->name);
-				appendAsType(&sql, paramName, fdwState->oraTable->cols[i]->pgtype);
-			}
-		}
+		addParam(&fdwState->paramList, ":ora_rowid", TEXTOID, ORA_TYPE_VARCHAR2, -1);
 	}
 
 	appendReturningClause(&sql, fdwState);
@@ -1835,10 +1834,8 @@ oraclePlanForeignModify(PlannerInfo *root, ModifyTable *plan, Index resultRelati
 
 /*
  * oracleBeginForeignModify
- * 		Prepare everything for the DML query:
- * 		The SQL statement is prepared, the type output functions for
- * 		the parameters are fetched, and the column numbers of the
- * 		resjunk attributes are stored in the "pkey" field.
+ * 		Prepare the Oracle statement and parameter output functions.
+ * 		Find the ROWID junk attribute for UPDATE and DELETE.
  */
 void
 oracleBeginForeignModify(ModifyTableState *mtstate, ResultRelInfo *rinfo, List *fdw_private, int subplan_index, int eflags)
@@ -1847,7 +1844,6 @@ oracleBeginForeignModify(ModifyTableState *mtstate, ResultRelInfo *rinfo, List *
 	EState *estate = mtstate->ps.state;
 	struct paramDesc *param;
 	bool varlena;
-	int i;
 #if PG_VERSION_NUM < 140000
 	Plan *subplan = mtstate->mt_plans[subplan_index]->plan;
 #else
@@ -1877,22 +1873,22 @@ oracleBeginForeignModify(ModifyTableState *mtstate, ResultRelInfo *rinfo, List *
 	for (param=fdw_state->paramList; param!=NULL; param=param->next)
 	{
 		/* ignore output parameters */
-		if (param->bindType == BIND_OUTPUT)
+		if (param->bindType == BIND_OUTPUT || param->colnum < 0)
 			continue;
 
 		getTypeOutputInfo(param->type, &param->output_func, &varlena);
 	}
 
-	/* loop through table columns */
-	for (i=0; i<fdw_state->oraTable->ncols; ++i)
+	if (mtstate->operation == CMD_UPDATE || mtstate->operation == CMD_DELETE)
 	{
-		if (! fdw_state->oraTable->cols[i]->pkey)
-			continue;
-
-		/* for primary key columns, get the resjunk attribute number and store it in "pkey" */
-		fdw_state->oraTable->cols[i]->pkey =
-			ExecFindJunkAttributeInTlist(subplan->targetlist,
-				fdw_state->oraTable->cols[i]->pgname);
+		fdw_state->rowid_attno = ExecFindJunkAttributeInTlist(subplan->targetlist,
+															 ORACLE_IDENTITY_JUNK_NAME);
+		if (fdw_state->rowid_attno == InvalidAttrNumber)
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
+					 errmsg("could not find the row identity for foreign table \"%s\"",
+							fdw_state->oraTable->pgname),
+					 errdetail("The scan must supply the junk attribute \"%s\".", ORACLE_IDENTITY_JUNK_NAME)));
 	}
 
 	/* create a memory context for short-lived memory */
@@ -2088,7 +2084,7 @@ oracleExecForeignInsert(EState *estate, ResultRelInfo *rinfo, TupleTableSlot *sl
 	oldcontext = MemoryContextSwitchTo(fdw_state->temp_cxt);
 
 	/* extract the values from the slot and store them in the parameters */
-	setModifyParameters(fdw_state->paramList, slot, planSlot, fdw_state->oraTable, fdw_state->session);
+	setModifyParameters(fdw_state, slot, planSlot);
 
 	/* execute the INSERT statement and store RETURNING values in oraTable's columns */
 	rows = oracleExecuteQuery(fdw_state->session, fdw_state->oraTable, fdw_state->paramList, 1);
@@ -2137,7 +2133,7 @@ oracleExecForeignUpdate(EState *estate, ResultRelInfo *rinfo, TupleTableSlot *sl
 	oldcontext = MemoryContextSwitchTo(fdw_state->temp_cxt);
 
 	/* extract the values from the slot and store them in the parameters */
-	setModifyParameters(fdw_state->paramList, slot, planSlot, fdw_state->oraTable, fdw_state->session);
+	setModifyParameters(fdw_state, slot, planSlot);
 
 	/* execute the UPDATE statement and store RETURNING values in oraTable's columns */
 	rows = oracleExecuteQuery(fdw_state->session, fdw_state->oraTable, fdw_state->paramList, 1);
@@ -2145,8 +2141,9 @@ oracleExecForeignUpdate(EState *estate, ResultRelInfo *rinfo, TupleTableSlot *sl
 	if (rows > 1)
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
-				errmsg("UPDATE on Oracle table changed %d rows instead of one in iteration %lu", rows, fdw_state->rowcount),
-				errhint("This probably means that you did not set the \"key\" option on all primary key columns.")));
+				errmsg("UPDATE on Oracle table \"%s\" changed %d rows instead of one in iteration %lu",
+					   fdw_state->oraTable->pgname, rows, fdw_state->rowcount),
+				errdetail("The statement was \"%s\".", fdw_state->query)));
 
 	MemoryContextSwitchTo(oldcontext);
 
@@ -2187,7 +2184,7 @@ oracleExecForeignDelete(EState *estate, ResultRelInfo *rinfo, TupleTableSlot *sl
 	oldcontext = MemoryContextSwitchTo(fdw_state->temp_cxt);
 
 	/* extract the values from the slot and store them in the parameters */
-	setModifyParameters(fdw_state->paramList, slot, planSlot, fdw_state->oraTable, fdw_state->session);
+	setModifyParameters(fdw_state, slot, planSlot);
 
 	/* execute the DELETE statement and store RETURNING values in oraTable's columns */
 	rows = oracleExecuteQuery(fdw_state->session, fdw_state->oraTable, fdw_state->paramList, 1);
@@ -2195,8 +2192,9 @@ oracleExecForeignDelete(EState *estate, ResultRelInfo *rinfo, TupleTableSlot *sl
 	if (rows > 1)
 		ereport(ERROR,
 				(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
-				errmsg("DELETE on Oracle table removed %d rows instead of one in iteration %lu", rows, fdw_state->rowcount),
-				errhint("This probably means that you did not set the \"key\" option on all primary key columns.")));
+				errmsg("DELETE on Oracle table \"%s\" removed %d rows instead of one in iteration %lu",
+					   fdw_state->oraTable->pgname, rows, fdw_state->rowcount),
+				errdetail("The statement was \"%s\".", fdw_state->query)));
 
 	MemoryContextSwitchTo(oldcontext);
 
@@ -2287,7 +2285,7 @@ oracleImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 		 *sample_percent = NULL, *prefetch = NULL, *lob_prefetch = NULL,
 		 *limit_to = NULL;
 	oraType type;
-	int charlen, typeprec, typescale, nullable, key, rc;
+	int charlen, typeprec, typescale, nullable, rc;
 	List *options, *result = NIL;
 	ListCell *cell;
 	oracleSession *session;
@@ -2528,7 +2526,6 @@ oracleImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 			&typeprec,
 			&typescale,
 			&nullable,
-			&key,
 			(int)skip_tables,
 			(int)skip_views,
 			(int)skip_matviews
@@ -2689,10 +2686,6 @@ oracleImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 					elog(DEBUG2, "column \"%s\" of table \"%s\" has an untranslatable data type", colname, tabname);
 					appendStringInfo(&buf, "text");
 			}
-
-			/* part of the primary key */
-			if (key)
-				appendStringInfo(&buf, " OPTIONS (key 'true')");
 
 			/* not nullable */
 			if (!nullable)
@@ -2882,7 +2875,6 @@ oracleGetOptions(Oid foreigntableid, Oid userid, List **options)
  * getColumnData
  * 		Get PostgreSQL column name and number, data type and data type modifier.
  * 		Set oraTable->npgcols.
- * 		For PostgreSQL 9.2 and better, find the primary key columns and mark them in oraTable.
  */
 void
 getColumnData(Oid foreigntableid, struct oraTable *oraTable)
@@ -2924,13 +2916,7 @@ getColumnData(Oid foreigntableid, struct oraTable *oraTable)
 			{
 				DefElem *def = (DefElem *)lfirst(option);
 
-				/* is it the "key" option and is it set to "true" ? */
-				if (strcmp(def->defname, OPT_KEY) == 0 && getBoolVal(def))
-				{
-					/* mark the column as primary key column */
-					oraTable->cols[index-1]->pkey = 1;
-				}
-				else if (strcmp(def->defname, OPT_STRIP_ZEROS) == 0 && getBoolVal(def))
+				if (strcmp(def->defname, OPT_STRIP_ZEROS) == 0 && getBoolVal(def))
 					oraTable->cols[index-1]->strip_zeros = 1;
 			}
 		}
@@ -2950,7 +2936,7 @@ getColumnData(Oid foreigntableid, struct oraTable *oraTable)
  *		As a side effect for base relations, we also mark the used columns in oraTable.
  */
 char
-*createQuery(struct OracleFdwState *fdwState, RelOptInfo *foreignrel, bool for_update, List *query_pathkeys)
+*createQuery(struct OracleFdwState *fdwState, RelOptInfo *foreignrel, bool for_update, bool need_rowid, List *query_pathkeys)
 {
 	ListCell *cell;
 	bool in_quote = false;
@@ -2967,9 +2953,12 @@ char
 	columnlist = foreignrel->reltarget->exprs;
 #endif
 
+	/* The ROWID scan target list already determined which columns to fetch. */
+	if (!need_rowid
 #ifdef JOIN_API
-	if (IS_SIMPLE_REL(foreignrel))
+		&& IS_SIMPLE_REL(foreignrel)
 #endif  /* JOIN_API */
+		)
 	{
 		/* find all the columns to include in the select list */
 
@@ -5375,7 +5364,7 @@ List
 	result = lappend(result, serializeString(fdwState->oraTable->name));
 	/* PostgreSQL table name */
 	result = lappend(result, serializeString(fdwState->oraTable->pgname));
-	/* number of columns in Oracle table */
+	/* number of column descriptors */
 	result = lappend(result, serializeInt(fdwState->oraTable->ncols));
 	/* number of columns in PostgreSQL table */
 	result = lappend(result, serializeInt(fdwState->oraTable->npgcols));
@@ -5391,7 +5380,6 @@ List
 		result = lappend(result, serializeInt(fdwState->oraTable->cols[i]->pgtypmod));
 		result = lappend(result, serializeInt(fdwState->oraTable->cols[i]->used));
 		result = lappend(result, serializeInt(fdwState->oraTable->cols[i]->strip_zeros));
-		result = lappend(result, serializeInt(fdwState->oraTable->cols[i]->pkey));
 		result = lappend(result, serializeInt(fdwState->oraTable->cols[i]->val_size));
 		/* don't serialize val, val_len, val_len4, val_null and varno */
 	}
@@ -5441,7 +5429,7 @@ Const
 struct OracleFdwState
 *deserializePlanData(List *list)
 {
-	struct OracleFdwState *state = palloc(sizeof(struct OracleFdwState));
+	struct OracleFdwState *state = palloc0(sizeof(struct OracleFdwState));
 	ListCell *cell = list_head(list);
 	int i, len;
 	struct paramDesc *param;
@@ -5514,7 +5502,7 @@ struct OracleFdwState
 	/* loop columns */
 	for (i=0; i<state->oraTable->ncols; ++i)
 	{
-		state->oraTable->cols[i] = (struct oraColumn *)palloc(sizeof(struct oraColumn));
+		state->oraTable->cols[i] = (struct oraColumn *)palloc0(sizeof(struct oraColumn));
 		state->oraTable->cols[i]->name = deserializeString(lfirst(cell));
 		cell = list_next(list, cell);
 		state->oraTable->cols[i]->oratype = (oraType)DatumGetInt32(((Const *)lfirst(cell))->constvalue);
@@ -5533,18 +5521,15 @@ struct OracleFdwState
 		cell = list_next(list, cell);
 		state->oraTable->cols[i]->strip_zeros = (int)DatumGetInt32(((Const *)lfirst(cell))->constvalue);
 		cell = list_next(list, cell);
-		state->oraTable->cols[i]->pkey = (int)DatumGetInt32(((Const *)lfirst(cell))->constvalue);
-		cell = list_next(list, cell);
 		state->oraTable->cols[i]->val_size = DatumGetInt32(((Const *)lfirst(cell))->constvalue);
 		cell = list_next(list, cell);
-		/*
-		 * Allocate memory for the result value.
-		 * Multiply the space to allocate with the prefetch count.
-		 */
-		state->oraTable->cols[i]->val = (char *)palloc(state->oraTable->cols[i]->val_size * state->prefetch);
-		state->oraTable->cols[i]->val_len = (uint16 *)palloc(sizeof(uint16) * state->prefetch);
-		state->oraTable->cols[i]->val_len4 = 0;
-		state->oraTable->cols[i]->val_null = (int16 *)palloc(sizeof(int16) * state->prefetch);
+		/* Only columns fetched by SELECT or DML RETURNING need result buffers. */
+		if (state->oraTable->cols[i]->used)
+		{
+			state->oraTable->cols[i]->val = (char *)palloc(state->oraTable->cols[i]->val_size * state->prefetch);
+			state->oraTable->cols[i]->val_len = (uint16 *)palloc(sizeof(uint16) * state->prefetch);
+			state->oraTable->cols[i]->val_null = (int16 *)palloc(sizeof(int16) * state->prefetch);
+		}
 	}
 
 	/* length of parameter list */
@@ -5785,9 +5770,13 @@ struct OracleFdwState
 	copy->oraTable->name = pstrdup(orig->oraTable->name);
 	copy->oraTable->pgname = pstrdup(orig->oraTable->pgname);
 	copy->oraTable->ncols = orig->oraTable->ncols;
+	/* The scan appends ROWID, which is a bind parameter in the modify plan. */
+	if (copy->oraTable->ncols > 0 &&
+		orig->oraTable->cols[copy->oraTable->ncols - 1]->pgattnum == ORACLE_IDENTITY_ATTRIBUTE)
+		--copy->oraTable->ncols;
 	copy->oraTable->npgcols = orig->oraTable->npgcols;
-	copy->oraTable->cols = (struct oraColumn **)palloc(sizeof(struct oraColumn *) * orig->oraTable->ncols);
-	for (i=0; i<orig->oraTable->ncols; ++i)
+	copy->oraTable->cols = (struct oraColumn **)palloc(sizeof(struct oraColumn *) * copy->oraTable->ncols);
+	for (i=0; i<copy->oraTable->ncols; ++i)
 	{
 		copy->oraTable->cols[i] = (struct oraColumn *)palloc(sizeof(struct oraColumn));
 		copy->oraTable->cols[i]->name = pstrdup(orig->oraTable->cols[i]->name);
@@ -5802,7 +5791,6 @@ struct OracleFdwState
 		copy->oraTable->cols[i]->pgtypmod = orig->oraTable->cols[i]->pgtypmod;
 		copy->oraTable->cols[i]->used = 0;
 		copy->oraTable->cols[i]->strip_zeros = orig->oraTable->cols[i]->strip_zeros;
-		copy->oraTable->cols[i]->pkey = orig->oraTable->cols[i]->pkey;
 		/* these are not needed for planning */
 		copy->oraTable->cols[i]->val = NULL;
 		copy->oraTable->cols[i]->val_size = orig->oraTable->cols[i]->val_size;
@@ -5818,6 +5806,10 @@ struct OracleFdwState
 	copy->order_clause = NULL;
 	copy->prefetch = orig->prefetch;
 	copy->lob_prefetch = orig->lob_prefetch;
+	copy->rel = NULL;
+	copy->tableoid_attno = InvalidAttrNumber;
+	copy->wholerow_attno = InvalidAttrNumber;
+	copy->rowid_attno = InvalidAttrNumber;
 
 	return copy;
 }
@@ -5893,9 +5885,11 @@ addParam(struct paramDesc **paramList, char *name, Oid pgtype, oraType oratype, 
  * 		"newslot" contains the new values, "oldslot" the old ones.
  */
 void
-setModifyParameters(struct paramDesc *paramList, TupleTableSlot *newslot, TupleTableSlot *oldslot, struct oraTable *oraTable, oracleSession *session)
+setModifyParameters(struct OracleFdwState *fdw_state, TupleTableSlot *newslot, TupleTableSlot *oldslot)
 {
 	struct paramDesc *param;
+	struct oraTable *oraTable = fdw_state->oraTable;
+	oracleSession *session = fdw_state->session;
 	Datum datum;
 	bool isnull;
 	int32 value_len;
@@ -5903,22 +5897,28 @@ setModifyParameters(struct paramDesc *paramList, TupleTableSlot *newslot, TupleT
 	StringInfoData s;
 	Oid pgtype;
 
-	for (param=paramList; param != NULL; param=param->next)
+	for (param=fdw_state->paramList; param != NULL; param=param->next)
 	{
 		/* don't do anything for output parameters */
 		if (param->bindType == BIND_OUTPUT)
 			continue;
 
-		if (param->name[1] == 'k')
+		if (param->colnum < 0)
 		{
-			/* for primary key parameters extract the resjunk entry */
-			datum = ExecGetJunkAttribute(oldslot, oraTable->cols[param->colnum]->pkey, &isnull);
+			/* get the hidden row identity from the original plan slot */
+			Assert(fdw_state->rowid_attno != InvalidAttrNumber);
+			datum = ExecGetJunkAttribute(oldslot, fdw_state->rowid_attno, &isnull);
+			if (isnull)
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_UNABLE_TO_CREATE_EXECUTION),
+						errmsg("cannot locate the row to be modified in Oracle table \"%s\"", oraTable->pgname),
+						errdetail("The row identity parameter \"%s\" is NULL.", param->name)));
+
+			param->value = TextDatumGetCString(datum);
+			continue;
 		}
-		else
-		{
-			/* for other parameters extract the datum from newslot */
-			datum = slot_getattr(newslot, oraTable->cols[param->colnum]->pgattnum, &isnull);
-		}
+		/* for other parameters extract the datum from newslot */
+		datum = slot_getattr(newslot, oraTable->cols[param->colnum]->pgattnum, &isnull);
 
 		switch (param->bindType)
 		{
@@ -6105,6 +6105,143 @@ hasTrigger(Relation rel, CmdType cmdtype)
 				|| (cmdtype == CMD_INSERT && rel->trigdesc->trig_insert_after_row)
 				|| (cmdtype == CMD_DELETE && rel->trigdesc->trig_delete_after_row));
 }
+
+/*
+ * findColumnByAttnum
+ * 		Return the Oracle column for a PostgreSQL attribute number,
+ * 		or NULL if the attribute is not mapped.
+ */
+static struct oraColumn *
+findColumnByAttnum(const struct oraTable *table, int attnum)
+{
+	int i;
+
+	for (i = 0; i < table->ncols; ++i)
+		if (table->cols[i]->pgattnum == attnum)
+			return table->cols[i];
+	return NULL;
+}
+
+/*
+ * getRowidColumn
+ * 		Return the hidden ROWID column, adding it if necessary,
+ * 		and mark it as used.
+ */
+static struct oraColumn *
+getRowidColumn(struct OracleFdwState *fdwState)
+{
+	struct oraTable *table;
+	struct oraColumn *rowid;
+
+	table = fdwState->oraTable;
+	rowid = findColumnByAttnum(table, ORACLE_IDENTITY_ATTRIBUTE);
+	if (rowid == NULL)
+	{
+		rowid = palloc0(sizeof(*rowid));
+		rowid->name = pstrdup("ROWID");
+		rowid->pgattnum = ORACLE_IDENTITY_ATTRIBUTE;
+		rowid->pgtypmod = -1;
+		rowid->oratype = ORA_TYPE_ROWID;
+		rowid->pgtype = TEXTOID;
+		rowid->val_size = sizeof(void *);
+		table->cols = repalloc(table->cols, sizeof(*table->cols) * (table->ncols + 1));
+		table->cols[table->ncols++] = rowid;
+	}
+	rowid->used = 1;
+	return rowid;
+}
+
+#if PG_VERSION_NUM >= 90500
+/*
+ * buildScanTlistWithRowid
+ * 		Keep the scan slot in table attribute order, followed by ROWID and
+ * 		any system or whole-row attributes needed by local expressions.
+ */
+static List *
+buildScanTlistWithRowid(struct OracleFdwState *fdwState, RelOptInfo *foreignrel, TupleDesc tupdesc, List *tlist, List *local_conds)
+{
+	List *vars;
+	List *result = NIL;
+	ListCell *lc;
+	Index varno = foreignrel->relid;
+	Var *tableoid = NULL, *wholerow = NULL;
+	int i;
+
+	/*
+	 * Collect Vars referenced by the scan output and local quals.
+	 * Remote-only quals are excluded so we do not fetch columns that are
+	 * only evaluated on Oracle.
+	 */
+#if PG_VERSION_NUM >= 90600
+	vars = pull_var_clause((Node *)foreignrel->reltarget->exprs, PVC_RECURSE_PLACEHOLDERS);
+	vars = list_concat(vars, pull_var_clause((Node *)tlist, PVC_RECURSE_PLACEHOLDERS));
+	vars = list_concat(vars, pull_var_clause((Node *)local_conds, PVC_RECURSE_PLACEHOLDERS));
+#else
+	vars = pull_var_clause((Node *)foreignrel->reltargetlist,
+		PVC_REJECT_AGGREGATES, PVC_RECURSE_PLACEHOLDERS);
+	vars = list_concat(vars, pull_var_clause((Node *)tlist, PVC_REJECT_AGGREGATES, PVC_RECURSE_PLACEHOLDERS));
+	vars = list_concat(vars, pull_var_clause((Node *)local_conds, PVC_REJECT_AGGREGATES, PVC_RECURSE_PLACEHOLDERS));
+#endif
+
+	/*
+	 * Mark Oracle columns needed locally and detect tableoid / whole-row
+	 * references.  Reject unsupported system columns, including explicit
+	 * ctid references (which share ORACLE_IDENTITY_ATTRIBUTE with TIDOID
+	 * instead of our TEXTOID ROWID Var).
+	 */
+	foreach(lc, vars)
+	{
+		Var *var = (Var *) lfirst(lc);
+
+		if (var->varno != varno || var->varlevelsup != 0)
+			continue;
+
+		if (var->varattno >= InvalidAttrNumber)
+		{
+			getUsedColumns((Expr *)var, fdwState->oraTable, varno);
+			if (var->varattno == InvalidAttrNumber)
+				wholerow = var;
+		}
+		else if (var->varattno == TableOidAttributeNumber)
+			tableoid = var;
+		else if (var->varattno != ORACLE_IDENTITY_ATTRIBUTE || var->vartype != TEXTOID)
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_COLUMN_NAME_NOT_FOUND),
+					 errmsg("system column with attribute number %d is not supported", var->varattno)));
+	}
+
+	/*
+	 * Populate the leading entries in table attribute order so convertTuple()
+	 * can write directly into the scan slot and whole-row values can be
+	 * formed from the prefix.  Use a NULL placeholder for dropped columns.
+	 */
+	for (i = 0; i < tupdesc->natts; ++i)
+	{
+		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
+		Expr *expr;
+
+		if (attr->attisdropped)
+			expr = (Expr *)makeNullConst(INT4OID, -1, InvalidOid);
+		else
+			expr = (Expr *)makeVar(varno, attr->attnum, attr->atttypid,
+								   attr->atttypmod, attr->attcollation, 0);
+		result = lappend(result, makeTargetEntry(expr, i + 1, NULL, false));
+	}
+
+	/*
+	 * Append the hidden ROWID immediately after the table attributes (matching
+	 * convertTuple()), followed by tableoid and/or whole-row if needed.
+	 */
+	result = lappend(result, makeTargetEntry((Expr *)makeVar(varno,
+		ORACLE_IDENTITY_ATTRIBUTE, TEXTOID, -1, InvalidOid, 0), ++i, NULL, false));
+	if (tableoid != NULL)
+		result = lappend(result, makeTargetEntry((Expr *)copyObject(tableoid), ++i, NULL, false));
+	if (wholerow != NULL)
+		result = lappend(result, makeTargetEntry((Expr *)copyObject(wholerow), ++i, NULL, false));
+
+	return result;
+}
+#endif
 
 void
 buildInsertQuery(StringInfo sql, struct OracleFdwState *fdwState)
@@ -6477,9 +6614,16 @@ convertTuple(struct OracleFdwState *fdw_state, unsigned int index, Datum *values
 	char *value = NULL, *oraval;
 	long value_len = 0;
 	int j, i = -1;
+	int ncols = fdw_state->oraTable->ncols;
+	struct oraColumn *rowid = NULL;
 	unsigned short oralen;
 	ErrorContextCallback errcb;
 	Oid pgtype;
+
+	/* ROWID is always appended as the last entry in oraTable->cols */
+	if (ncols > 0 &&
+		fdw_state->oraTable->cols[ncols - 1]->pgattnum == ORACLE_IDENTITY_ATTRIBUTE)
+		rowid = fdw_state->oraTable->cols[--ncols];
 
 	/* initialize error context callback, install it only during conversions */
 	errcb.callback = errorContextCallback;
@@ -6489,7 +6633,7 @@ convertTuple(struct OracleFdwState *fdw_state, unsigned int index, Datum *values
 	for (j=0; j<fdw_state->oraTable->npgcols; ++j)
 	{
 		/* for dropped columns, insert a NULL */
-		if ((i + 1 < fdw_state->oraTable->ncols)
+		if ((i + 1 < ncols)
 				&& (fdw_state->oraTable->cols[i + 1]->pgattnum > j + 1))
 		{
 			nulls[j] = true;
@@ -6505,7 +6649,7 @@ convertTuple(struct OracleFdwState *fdw_state, unsigned int index, Datum *values
 		 * Geometry columns are NULL if the value is NULL,
 		 * for all other types use the NULL indicator.
 		 */
-		if (i >= fdw_state->oraTable->ncols
+		if (i >= ncols
 			|| fdw_state->oraTable->cols[i]->used == 0
 			|| (fdw_state->oraTable->cols[i]->oratype == ORA_TYPE_GEOMETRY
 				&& ((ora_geometry *)fdw_state->oraTable->cols[i]->val)->geometry == NULL)
@@ -6710,6 +6854,35 @@ convertTuple(struct OracleFdwState *fdw_state, unsigned int index, Datum *values
 				|| fdw_state->oraTable->cols[i]->oratype == ORA_TYPE_CLOB
 				|| fdw_state->oraTable->cols[i]->oratype == ORA_TYPE_NCLOB)
 			pfree(value);
+	}
+
+	/* convert the appended hidden ROWID, if fetched */
+	if (rowid != NULL && rowid->used)
+	{
+		int pos = fdw_state->oraTable->npgcols;
+
+		if (rowid->val_null[index - 1] == -1)
+		{
+			nulls[pos] = true;
+			values[pos] = PointerGetDatum(NULL);
+		}
+		else
+		{
+			char rowid_buf[ORACLE_UROWID_TEXT_CAPACITY];
+
+			oraval = rowid->val + (index - 1) * rowid->val_size;
+
+			if (rowid->val_null[index - 1] != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+						 errmsg("Oracle row identity is truncated")));
+
+			oralen = oracleGetRowid(fdw_state->session, (void *)oraval,
+									rowid_buf, sizeof(rowid_buf));
+
+			nulls[pos] = false;
+			values[pos] = PointerGetDatum(cstring_to_text_with_len(rowid_buf, oralen));
+		}
 	}
 }
 
