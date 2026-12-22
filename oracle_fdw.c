@@ -258,6 +258,8 @@ static struct OracleFdwOption valid_options[] = {
 struct OracleFdwState {
 	char *dbserver;                /* Oracle connect string */
 	oraIsoLevel isolation_level;   /* Transaction Isolation Level */
+	Oid serverid;                  /* OID of the foreign server object */
+	Oid userid;                    /* effective user OID for the user mapping */
 	char *user;                    /* Oracle username */
 	char *password;                /* Oracle password */
 	char *nls_lang;                /* Oracle locale information */
@@ -2730,6 +2732,13 @@ struct OracleFdwState
 	bool nchar = false, set_timezone = false;
 
 	/*
+	 * Remember the foreign server object and the effective user ID.
+	 * They will be used by deserializePlanData to retrieve the password.
+	 */
+	fdwState->serverid = GetForeignTable(foreigntableid)->serverid;
+	fdwState->userid = (userid != InvalidOid) ? userid : GetUserId();
+
+	/*
 	 * Get all relevant options from the foreign table, the user mapping,
 	 * the foreign server and the foreign data wrapper.
 	 */
@@ -3438,6 +3447,8 @@ foreign_join_ok(PlannerInfo *root, RelOptInfo *joinrel, JoinType jointype,
 	/* copy outerrel's infomation to fdwstate */
 	fdwState->dbserver = fdwState_o->dbserver;
 	fdwState->isolation_level = fdwState_o->isolation_level;
+	fdwState->serverid = fdwState_o->serverid;
+	fdwState->userid = (fdwState_o->userid != InvalidOid) ? fdwState_o->userid : fdwState_i->userid;
 	fdwState->user     = fdwState_o->user;
 	fdwState->password = fdwState_o->password;
 	fdwState->nls_lang = fdwState_o->nls_lang;
@@ -5357,10 +5368,15 @@ List
 	result = lappend(result, serializeInt((int)fdwState->isolation_level));
 	/* have_nchar */
 	result = lappend(result, serializeInt((int)fdwState->have_nchar));
-	/* user name */
-	result = lappend(result, serializeString(fdwState->user));
-	/* password */
-	result = lappend(result, serializeString(fdwState->password));
+	/*
+	 * We cannot serialize the Oracle credentials, because that would mean that
+	 * they are stored in the execution plan and could by retrieved by the user
+	 * by turning on "debug_print_plan".  Instead, we serialize the foreign
+	 * server and the effective user ID, so that deserializePlanData() can get
+	 * the information from the user mapping.
+	 */
+	result = lappend(result, serializeOid(fdwState->serverid));
+	result = lappend(result, serializeOid(fdwState->userid));
 	/* nls_lang */
 	result = lappend(result, serializeString(fdwState->nls_lang));
 	/* timezone */
@@ -5445,6 +5461,8 @@ struct OracleFdwState
 	ListCell *cell = list_head(list);
 	int i, len;
 	struct paramDesc *param;
+	UserMapping *mapping;
+	ListCell *optcell;
 
 	/* session will be set upon connect */
 	state->session = NULL;
@@ -5471,13 +5489,26 @@ struct OracleFdwState
 	state->have_nchar = (bool)DatumGetInt32(((Const *)lfirst(cell))->constvalue);
 	cell = list_next(list, cell);
 
-	/* user */
-	state->user = deserializeString(lfirst(cell));
+	/* foreign server and effective user OID */
+	state->serverid = DatumGetObjectId(((Const *)lfirst(cell))->constvalue);
+	cell = list_next(list, cell);
+	state->userid = DatumGetObjectId(((Const *)lfirst(cell))->constvalue);
 	cell = list_next(list, cell);
 
-	/* password */
-	state->password = deserializeString(lfirst(cell));
-	cell = list_next(list, cell);
+	/* get user name and password from user mapping */
+	state->user = NULL;
+	state->password = NULL;
+	mapping = GetUserMapping(state->userid, state->serverid);
+	foreach(optcell, mapping->options)
+	{
+		DefElem *def = (DefElem *) lfirst(optcell);
+
+		if (strcmp(def->defname, OPT_USER) == 0)
+			state->user = strVal(def->arg);
+		else if (strcmp(def->defname, OPT_PASSWORD) == 0)
+			state->password = strVal(def->arg);
+	}
+	Assert(state->user && state->password);
 
 	/* nls_lang */
 	state->nls_lang = deserializeString(lfirst(cell));
@@ -5771,6 +5802,8 @@ struct OracleFdwState
 	copy->dbserver = pstrdup(orig->dbserver);
 	copy->isolation_level = orig->isolation_level;
 	copy->have_nchar = orig->have_nchar;
+	copy->serverid = orig->serverid;
+	copy->userid = orig->userid;
 	copy->user = pstrdup(orig->user);
 	copy->password = pstrdup(orig->password);
 	copy->nls_lang = pstrdup(orig->nls_lang);

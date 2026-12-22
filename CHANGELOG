@@ -16,6 +16,11 @@ Version 2.10.0
     releases.  The errors look like
       Internal oracle_fdw error: encountered unknown node type 46.
     Report and analysis by Ziming Zhang.
+  - Prevent the user from retrieving the Oracle credentials.
+    Previously, they were stored in the "fdw_private" list and could be
+    accessed by enabling "debug_print_plan".
+    Report by Nitin Jadhav and Ilja Staroverov.
+    Based on a patch by Ilja Staroverov.
 
   Enhancements:
   - If a remote DDL statement ends the Oracle transaction and a subtransaction
