@@ -5726,6 +5726,7 @@ char
 	struct pg_itm itm;
 	StringInfoData s;
 	char *sign;
+	int64 days;
 
 	interval2itm(*DatumGetIntervalP(datum), &itm);
 
@@ -5749,15 +5750,20 @@ char
 	else
 		sign = "";
 
-	if (itm.tm_hour > 23)
-		ereport(ERROR,
-				(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
-				 errmsg("invalid value for Oracle INTERVAL DAY TO SECOND"),
-				 errdetail("The \"hour\" must be less than 24.")));
+	/*
+	 * Oracle allows no more than 23 hours, so turn the rest into days.
+	 * That doesn't change the result, because a day in an Oracle interval
+	 * is always 24 hours long, even if daylight saving time starts or ends.
+	 */
+	days = itm.tm_mday + itm.tm_hour / 24;
+
+	/* Oracle intervals have at most nine digits for the days */
+	if (days > 999999999)
+		return NULL;
 
 	initStringInfo(&s);
 	appendStringInfo(&s, "INTERVAL '%s%d %02d:%02d:%02d.%06d' DAY(9) TO SECOND(6)",
-					 sign, itm.tm_mday, (int)itm.tm_hour, itm.tm_min, itm.tm_sec, itm.tm_usec);
+					 sign, (int)days, (int)(itm.tm_hour % 24), itm.tm_min, itm.tm_sec, itm.tm_usec);
 
 	return s.data;
 }
