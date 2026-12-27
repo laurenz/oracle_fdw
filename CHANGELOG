@@ -21,10 +21,6 @@ Version 2.10.0
     accessed by enabling "debug_print_plan".
     Report by Nitin Jadhav and Ilja Staroverov.
     Based on a patch by Ilja Staroverov.
-  - Fix WHERE conditions that use an interval of 24 hours or more, for example
-      WHERE ts > now() - interval '24 hours'
-    These conditions used to fail with the error
-      invalid value for Oracle INTERVAL DAY TO SECOND
 
   Enhancements:
   - If a remote DDL statement ends the Oracle transaction and a subtransaction
@@ -34,6 +30,11 @@ Version 2.10.0
   - Add a CI workflow that automatically tests new commits against PostgreSQL
     v18 and both Oracle server 21/client 19 and Oracle server 23/client 23.
     Patch by Ziming Zhang.
+  - Push down WHERE conditions that use an interval of 24 hours or more, like
+      WHERE ts > current_timestamp - INTERVAL '24 hours'
+    These conditions used to fail with the error
+      invalid value for Oracle INTERVAL DAY TO SECOND
+    Patch by Claniel.
 
 Version 2.9.0, released 2026-06-08
 
