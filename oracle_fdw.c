@@ -1319,8 +1319,9 @@ oracleBeginForeignScan(ForeignScanState *node, int eflags)
 		paramDesc->type = exprType((Node *)(expr->expr));
 
 		if (paramDesc->type == TEXTOID || paramDesc->type == VARCHAROID
-				|| paramDesc->type == BPCHAROID || paramDesc->type == CHAROID
-				|| paramDesc->type == DATEOID || paramDesc->type == TIMESTAMPOID
+				|| paramDesc->type == BPCHAROID || paramDesc->type == CHAROID)
+			paramDesc->bindType = BIND_CHAR;
+		else if (paramDesc->type == DATEOID || paramDesc->type == TIMESTAMPOID
 				|| paramDesc->type == TIMESTAMPTZOID || paramDesc->type == UUIDOID)
 			paramDesc->bindType = BIND_STRING;
 		else
@@ -5962,6 +5963,7 @@ setModifyParameters(struct paramDesc *paramList, TupleTableSlot *newslot, TupleT
 		switch (param->bindType)
 		{
 			case BIND_STRING:
+			case BIND_CHAR:
 			case BIND_NUMBER:
 				if (isnull)
 				{

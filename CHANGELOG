@@ -21,6 +21,11 @@ Version 2.10.0
     accessed by enabling "debug_print_plan".
     Report by Nitin Jadhav and Ilja Staroverov.
     Based on a patch by Ilja Staroverov.
+  - Fix WHERE conditions that compare a CHAR or NCHAR column with a parameter.
+    Oracle did not ignore the trailing blanks in the column, so a prepared
+    statement or a PL/pgSQL function with a condition like
+      WHERE charcol = $1
+    stopped finding rows as soon as it used a generic plan.
 
   Enhancements:
   - If a remote DDL statement ends the Oracle transaction and a subtransaction
