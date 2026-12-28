@@ -343,6 +343,11 @@ EXPLAIN (COSTS off) SELECT id FROM typetest1 WHERE nullif(id, 1) IS NULL ORDER B
 -- test coalesce() pushdown
 SELECT id FROM typetest1 WHERE coalesce(d, current_date) = current_date ORDER BY id;
 EXPLAIN (COSTS off) SELECT id FROM typetest1 WHERE coalesce(d, current_date) = current_date ORDER BY id;
+-- test pushdown of intervals with more than 23 hours
+SELECT id FROM typetest1 WHERE ts < now() - interval '24 hours' ORDER BY id;
+EXPLAIN (COSTS off) SELECT id FROM typetest1 WHERE ts < now() - interval '24 hours' ORDER BY id;
+SELECT id FROM typetest1 WHERE ts + interval '1 day 36 hours' = '2009-01-30 03:02:54.893532 PST';
+SELECT id FROM typetest1 WHERE ts + interval '-50 hours' = '2009-01-25 13:02:54.893532 PST';
 -- test modifications that need no foreign scan scan (bug #295)
 DELETE FROM typetest1 WHERE FALSE;
 UPDATE shorty SET c = NULL WHERE FALSE RETURNING *;

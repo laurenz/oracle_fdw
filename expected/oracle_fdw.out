@@ -433,6 +433,33 @@ EXPLAIN (COSTS off) SELECT id FROM typetest1 WHERE coalesce(d, current_date) = c
    Oracle query: SELECT /*35a63162ca43cf45*/ r1."ID", r1."D" FROM "TYPETEST1" r1 WHERE (COALESCE(r1."D", TRUNC(CAST (CAST(:now AS TIMESTAMP WITH TIME ZONE) AS DATE))) = TRUNC(CAST (CAST(:now AS TIMESTAMP WITH TIME ZONE) AS DATE))) ORDER BY r1."ID" ASC NULLS LAST
 (2 rows)
 
+-- test pushdown of intervals with more than 23 hours
+SELECT id FROM typetest1 WHERE ts < now() - interval '24 hours' ORDER BY id;
+ id 
+----
+  1
+  3
+(2 rows)
+
+EXPLAIN (COSTS off) SELECT id FROM typetest1 WHERE ts < now() - interval '24 hours' ORDER BY id;
+                                                                                                            QUERY PLAN                                                                                                             
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan on typetest1
+   Oracle query: SELECT /*fc2c099ceacb67f6*/ r1."ID", r1."TS" FROM "TYPETEST1" r1 WHERE (r1."TS" < ((CAST (:now AS TIMESTAMP WITH TIME ZONE)) - INTERVAL '1 00:00:00.000000' DAY(9) TO SECOND(6))) ORDER BY r1."ID" ASC NULLS LAST
+(2 rows)
+
+SELECT id FROM typetest1 WHERE ts + interval '1 day 36 hours' = '2009-01-30 03:02:54.893532 PST';
+ id 
+----
+  1
+(1 row)
+
+SELECT id FROM typetest1 WHERE ts + interval '-50 hours' = '2009-01-25 13:02:54.893532 PST';
+ id 
+----
+  1
+(1 row)
+
 -- test modifications that need no foreign scan scan (bug #295)
 DELETE FROM typetest1 WHERE FALSE;
 UPDATE shorty SET c = NULL WHERE FALSE RETURNING *;
