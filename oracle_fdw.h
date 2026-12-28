@@ -18,6 +18,9 @@
 /* oracle_fdw version */
 #define ORACLE_FDW_VERSION "2.10.0devel"
 
+/* UROWID binary values are at most 4000 bytes, up to 5336 base64 characters. */
+#define ORACLE_UROWID_TEXT_CAPACITY 5336
+
 /* definitions that need OCI */
 #ifdef OCI_ORACLE
 /*
@@ -100,6 +103,7 @@ typedef enum
 	ORA_TYPE_LONGRAW,
 	ORA_TYPE_GEOMETRY,
 	ORA_TYPE_XMLTYPE,
+	ORA_TYPE_ROWID,
 	ORA_TYPE_OTHER
 } oraType;
 
@@ -125,8 +129,7 @@ struct oraColumn
 	int pgtypmod;       /* PostgreSQL type modifier */
 	int used;           /* is the column used in the query? */
 	int strip_zeros;    /* should ASCII zero be removed from Oracle strings? */
-	int pkey;           /* nonzero for primary keys, later set to the resjunk attribute number */
-	char *val;          /* buffer for Oracle to return results in (LOB locators for LOBs) */
+	char *val;          /* buffer for Oracle to return results in (descriptors for LOBs and ROWIDs) */
 	int32_t val_size;   /* allocated size of one element in val */
 	uint16_t *val_len;  /* array of actual lengths of val */
 	uint32_t val_len4;  /* actual length of val - for bind callbacks */
@@ -138,7 +141,7 @@ struct oraTable
 {
 	char *name;    /* name in Oracle */
 	char *pgname;  /* for error messages */
-	int ncols;     /* number of columns */
+	int ncols;     /* number of entries in cols, including hidden columns */
 	int npgcols;   /* number of columns (including dropped) in the PostgreSQL foreign table */
 	struct oraColumn **cols;
 };
@@ -162,7 +165,7 @@ struct paramDesc
 	char *value;           /* value rendered for Oracle */
 	void *node;            /* the executable expression */
 	Oid output_func;       /* runtime type output function for a DML input */
-	int colnum;            /* corresponding column in oraTable (-1 in SELECT queries unless output column) */
+	int colnum;            /* corresponding column in oraTable, or -1 for non-column inputs */
 	void *bindh;           /* bind handle */
 	struct paramDesc *next;
 };
@@ -222,10 +225,11 @@ extern unsigned int oracleExecuteQuery(oracleSession *session, const struct oraT
 extern unsigned int oracleFetchNext(oracleSession *session, unsigned int prefetch);
 extern void oracleExecuteCall(oracleSession *session, char * const stmt);
 extern void oracleGetLob(oracleSession *session, void *locptr, oraType type, char **value, long *value_len);
+extern uint16_t oracleGetRowid(oracleSession *session, void *rowidptr, char *buf, uint16_t buf_size);
 extern void oracleClientVersion(int *major, int *minor, int *update, int *patch, int *port_patch);
 extern void oracleServerVersion(oracleSession *session, int *major, int *minor, int *update, int *patch, int *port_patch);
 extern void *oracleGetGeometryType(oracleSession *session);
-extern int oracleGetImportColumn(oracleSession *session, char *dblink, char *schema, char *limit_to, char **tabname, char **colname, oraType *type, int *charlen, int *typeprec, int *typescale, int *nullable, int *key, int skip_tables, int skip_views, int skip_matviews);
+extern int oracleGetImportColumn(oracleSession *session, char *dblink, char *schema, char *limit_to, char **tabname, char **colname, oraType *type, int *charlen, int *typeprec, int *typescale, int *nullable, int skip_tables, int skip_views, int skip_matviews);
 
 /*
  * functions defined in oracle_fdw.c
