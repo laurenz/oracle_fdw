@@ -648,6 +648,25 @@ EXECUTE tenpar('', '', '', '', '', '', '', '', 0, 1);
 (0 rows)
 
 ROLLBACK;
+-- test string parameters with CHAR and NCHAR columns
+BEGIN;
+SET LOCAL plan_cache_mode = force_generic_plan;
+PREPARE charpar(text) AS
+   SELECT id FROM typetest1
+   WHERE c = $1 AND nc = $1 AND vc = $1 AND nvc = $1;
+EXECUTE charpar('short');
+ id 
+----
+  4
+(1 row)
+
+ROLLBACK;
+SELECT id FROM typetest1 WHERE c = (SELECT 'short'::text);
+ id 
+----
+  4
+(1 row)
+
 /*
  * Test current_timestamp.
  */

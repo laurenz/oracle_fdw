@@ -423,6 +423,15 @@ PREPARE tenpar(char, char, varchar, varchar, varchar, varchar, text, text, float
      AND nvc < $6 AND lc > $7 AND lnc > $8 AND fl = $9 AND id = $10;
 EXECUTE tenpar('', '', '', '', '', '', '', '', 0, 1);
 ROLLBACK;
+-- test string parameters with CHAR and NCHAR columns
+BEGIN;
+SET LOCAL plan_cache_mode = force_generic_plan;
+PREPARE charpar(text) AS
+   SELECT id FROM typetest1
+   WHERE c = $1 AND nc = $1 AND vc = $1 AND nvc = $1;
+EXECUTE charpar('short');
+ROLLBACK;
+SELECT id FROM typetest1 WHERE c = (SELECT 'short'::text);
 
 /*
  * Test current_timestamp.

@@ -35,6 +35,13 @@
 /* number of bytes to read per LOB chunk */
 #define LOB_CHUNK_SIZE 65536
 
+/*
+ * Longest string in bytes that is bound as CHAR.
+ * The limit for CHAR is 2000 bytes, but the string can get twice as long
+ * when Oracle converts it to NCHAR.
+ */
+#define MAX_CHAR_SIZE 1000
+
 /* emit no error messages when set, used for shutdown */
 static int silent = 0;
 
@@ -2019,6 +2026,17 @@ oracleExecuteQuery(oracleSession *session, const struct oraTable *oraTable, stru
 					value = param->value;
 					value_len = strlen(param->value)+1;
 					value_type = SQLT_STR;
+					break;
+				case BIND_CHAR:
+					/*
+					 * Oracle ignores trailing blanks if it compares a CHAR
+					 * with a CHAR, but not if it compares it with a VARCHAR2.
+					 * String literals are CHAR, so bind parameters as CHAR too,
+					 * otherwise they don't match the values in a CHAR column.
+					 */
+					value = param->value;
+					value_len = strlen(param->value)+1;
+					value_type = (value_len - 1 > MAX_CHAR_SIZE) ? SQLT_STR : SQLT_AVC;
 					break;
 				case BIND_LONGRAW:
 					value = param->value;

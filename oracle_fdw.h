@@ -147,6 +147,7 @@ struct oraTable
 
 typedef enum {
 	BIND_STRING,
+	BIND_CHAR,
 	BIND_NUMBER,
 	BIND_LONG,
 	BIND_LONGRAW,
