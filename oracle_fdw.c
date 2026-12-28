@@ -5718,7 +5718,7 @@ deparseTimestamp(Datum datum, bool hasTimezone)
 
 /*
  * deparseInterval
- * 		Render a PostgreSQL timestamp so that Oracle can parse it.
+ * 		Render a PostgreSQL interval so that Oracle can parse it.
  */
 char
 *deparseInterval(Datum datum)
