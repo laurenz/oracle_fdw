@@ -18,6 +18,14 @@
 /* oracle_fdw version */
 #define ORACLE_FDW_VERSION "2.10.0devel"
 
+/* Oracle transaction isolation levels */
+typedef enum
+{
+	ORA_TRANS_READ_COMMITTED,
+	ORA_TRANS_READ_ONLY,
+	ORA_TRANS_SERIALIZABLE
+} oraIsoLevel;
+
 /* definitions that need OCI */
 #ifdef OCI_ORACLE
 /*
@@ -31,6 +39,7 @@ struct connEntry
 	OCISession *userhp;
 	OCIType *geomtype;
 	struct stmtHandleEntry *stmtlist;
+	oraIsoLevel active_isolation_level;
 	int xact_level;  /* 0 = none, 1 = main, else subtransaction */
 	struct connEntry *next;
 };
@@ -196,14 +205,6 @@ typedef struct
 	double *coord;   /* unpacked SDO_ORDINATES entries */
 } ora_geometry;
 
-/* Oracle transaction isolation levels */
-typedef enum
-{
-	ORA_TRANS_READ_COMMITTED,
-	ORA_TRANS_READ_ONLY,
-	ORA_TRANS_SERIALIZABLE
-} oraIsoLevel;
-
 /*
  * functions defined in oracle_utils.c
  */
@@ -218,7 +219,8 @@ extern int oracleIsStatementOpen(oracleSession *session);
 extern struct oraTable *oracleDescribe(oracleSession *session, char *dblink, char *schema, char *table, char *pgname, long max_long, int *has_geometry);
 extern void oracleExplain(oracleSession *session, const char *query, int *nrows, char ***plan);
 extern void oraclePrepareQuery(oracleSession *session, const char *query, const struct oraTable *oraTable, unsigned int prefetch, unsigned int lob_prefetch);
-extern unsigned int oracleExecuteQuery(oracleSession *session, const struct oraTable *oraTable, struct paramDesc *paramList, unsigned int prefetch);
+extern unsigned int oracleExecuteQuery(oracleSession *session, const struct oraTable *oraTable, struct paramDesc *paramList, unsigned int prefetch, void *snap_key);
+extern void oracleReleaseSnapshots(void *snap_key);
 extern unsigned int oracleFetchNext(oracleSession *session, unsigned int prefetch);
 extern void oracleExecuteCall(oracleSession *session, char * const stmt);
 extern void oracleGetLob(oracleSession *session, void *locptr, oraType type, char **value, long *value_len);
@@ -233,6 +235,7 @@ extern int oracleGetImportColumn(oracleSession *session, char *dblink, char *sch
 extern char *oracleGetShareFileName(const char *relativename);
 extern void oracleRegisterCallback(void *arg);
 extern void oracleUnregisterCallback(void *arg);
+extern void oracleRegisterStmtCallback(void *snap_key);
 extern void *oracleAlloc(size_t size);
 extern void *oracleRealloc(void *p, size_t size);
 extern void oracleFree(void *p);
